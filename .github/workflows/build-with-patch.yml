@@ -1,0 +1,79 @@
+name: Build with GymMane patch
+
+# Run it by hand: Actions tab -> "Build with GymMane patch" -> Run workflow.
+# It applies librepods-external-hrm.patch (uploaded at the root of your fork) to the exact android/rewrite
+# commit the patch was written for, builds the FOSS debug APK and attaches it to the run. No secret is needed.
+
+on:
+  workflow_dispatch:
+
+env:
+  BASE_SHA: 2e244d3fc7a52aa8bf6177480f1efa4f0d3bc415
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout your fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Keep the patch aside
+        run: |
+          mkdir -p "$RUNNER_TEMP/p"
+          cp ./*.patch "$RUNNER_TEMP/p/"
+          ls -la "$RUNNER_TEMP/p"
+
+      - name: Check out the upstream android/rewrite commit the patch was made for
+        run: |
+          git remote add upstream https://github.com/librepods-org/librepods.git
+          git fetch --quiet upstream android/rewrite
+          git checkout --detach "$BASE_SHA"
+
+      - name: Apply the patch
+        run: git -c user.name=ci -c user.email=ci@example.invalid am --3way "$RUNNER_TEMP"/p/*.patch
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install the NDK
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "ndk;30.0.14904198"
+
+      - name: Build the debug APK
+        shell: bash
+        working-directory: android
+        run: ./gradlew --no-daemon assembleFossDebug 2>&1 | tee ../build.log
+
+      - name: Run the unit tests (does not block the APK)
+        if: always()
+        continue-on-error: true
+        shell: bash
+        working-directory: android
+        run: ./gradlew --no-daemon testFossDebugUnitTest 2>&1 | tee ../test.log
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: LibrePods-APK
+          path: android/app/build/outputs/apk/foss/debug/app-foss-debug.apk
+          if-no-files-found: error
+
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LibrePods-logs
+          path: |
+            build.log
+            test.log
+          if-no-files-found: ignore
