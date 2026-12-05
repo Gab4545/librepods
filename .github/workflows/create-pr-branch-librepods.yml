@@ -1,0 +1,48 @@
+name: Create pull request branch
+
+# Run it by hand: Actions tab -> "Create pull request branch" -> Run workflow.
+# It applies librepods-external-hrm.patch to the upstream android/rewrite commit it was written for, as a single
+# commit in YOUR name, and pushes it to your fork as the branch feature/external-hrm-control.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  BASE_SHA: 2e244d3fc7a52aa8bf6177480f1efa4f0d3bc415
+  BRANCH: feature/external-hrm-control
+
+jobs:
+  branch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout your fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Keep the patch aside
+        run: |
+          mkdir -p "$RUNNER_TEMP/p"
+          cp ./*.patch "$RUNNER_TEMP/p/"
+
+      - name: Start from the upstream commit
+        run: |
+          git remote add upstream https://github.com/librepods-org/librepods.git
+          git fetch --quiet upstream android/rewrite
+          git checkout -B "$BRANCH" "$BASE_SHA"
+
+      - name: Apply the patch in your name
+        run: |
+          NAME="${{ github.actor }}"
+          EMAIL="${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
+          sed -i "s|^From: .*|From: $NAME <$EMAIL>|" "$RUNNER_TEMP"/p/*.patch
+          git -c user.name="$NAME" -c user.email="$EMAIL" am --3way "$RUNNER_TEMP"/p/*.patch
+          git log --format='%h %an <%ae> %s' -3
+
+      - name: Push the branch to your fork
+        run: |
+          git push --force origin "$BRANCH"
+          echo "Branch pushed: https://github.com/${{ github.repository }}/tree/$BRANCH"
