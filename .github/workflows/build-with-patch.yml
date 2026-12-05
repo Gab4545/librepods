@@ -41,13 +41,11 @@ jobs:
           distribution: zulu
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install the NDK
+      - name: Install the NDK (the runner already has the Android SDK)
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "ndk;30.0.14904198"
+          SDKMANAGER="${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "ndk;30.0.14904198"
 
       - name: Build the debug APK
         shell: bash
