@@ -1,0 +1,854 @@
+From 781da5aa6781b227abdab7c7841dad22df33fd38 Mon Sep 17 00:00:00 2001
+From: dev <dev@example.invalid>
+Date: Thu, 3 Dec 2026 20:05:10 +0000
+Subject: [PATCH] android: let other apps request heart rate monitoring (bound
+ Messenger service)
+
+---
+ android/app/build.gradle.kts                  |   2 +
+ android/app/src/main/AndroidManifest.xml      |   9 +
+ .../librepods/external/ExternalHrmApi.kt      |  84 +++++++
+ .../librepods/external/HrmControlService.kt   | 166 +++++++++++++
+ .../external/HrmSessionCoordinator.kt         | 146 ++++++++++++
+ .../presentation/viewmodel/AppleViewModel.kt  |  12 +-
+ .../librepods/services/LibrePodsService.kt    |   9 +
+ .../external/HrmSessionCoordinatorTest.kt     | 225 ++++++++++++++++++
+ docs/EXTERNAL_HRM_API.md                      |  73 ++++++
+ 9 files changed, 724 insertions(+), 2 deletions(-)
+ create mode 100644 android/app/src/main/kotlin/me/kavishdevar/librepods/external/ExternalHrmApi.kt
+ create mode 100644 android/app/src/main/kotlin/me/kavishdevar/librepods/external/HrmControlService.kt
+ create mode 100644 android/app/src/main/kotlin/me/kavishdevar/librepods/external/HrmSessionCoordinator.kt
+ create mode 100644 android/app/src/test/kotlin/me/kavishdevar/librepods/external/HrmSessionCoordinatorTest.kt
+ create mode 100644 docs/EXTERNAL_HRM_API.md
+
+diff --git a/android/app/build.gradle.kts b/android/app/build.gradle.kts
+index e3ba094..5d18a86 100644
+--- a/android/app/build.gradle.kts
++++ b/android/app/build.gradle.kts
+@@ -198,6 +198,8 @@ dependencies {
+ //    compileOnly(files("../../../framework-classes.jar"))
+     implementation(libs.androidx.healthconnect.client)
+     implementation(libs.materialKolor.material3)
++
++    testImplementation("junit:junit:4.13.2")
+ }
+ 
+ aboutLibraries {
+diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
+index 94bddb1..902013f 100644
+--- a/android/app/src/main/AndroidManifest.xml
++++ b/android/app/src/main/AndroidManifest.xml
+@@ -127,6 +127,15 @@
+             android:exported="true"
+             android:foregroundServiceType="connectedDevice"
+             android:permission="android.permission.BLUETOOTH_CONNECT" />
++        <!-- Lets any app request heart rate monitoring.
++             Caller identity is verified from the uid of each message, not from this export. -->
++        <service
++            android:name=".external.HrmControlService"
++            android:exported="true">
++            <intent-filter>
++                <action android:name="me.kavishdevar.librepods.action.HEART_RATE_CONTROL" />
++            </intent-filter>
++        </service>
+         <service
+             android:name=".services.AirPodsQSService"
+             android:exported="true"
+diff --git a/android/app/src/main/kotlin/me/kavishdevar/librepods/external/ExternalHrmApi.kt b/android/app/src/main/kotlin/me/kavishdevar/librepods/external/ExternalHrmApi.kt
+new file mode 100644
+index 0000000..158d4da
+--- /dev/null
++++ b/android/app/src/main/kotlin/me/kavishdevar/librepods/external/ExternalHrmApi.kt
+@@ -0,0 +1,84 @@
++/*
++    LibrePods - AirPods liberated from Apple’s ecosystem
++    Copyright (C) 2025 LibrePods contributors
++
++    This program is free software: you can redistribute it and/or modify
++    it under the terms of the GNU General Public License as published by
++    the Free Software Foundation, either version 3 of the License, or
++    any later version.
++
++    This program is distributed in the hope that it will be useful,
++    but WITHOUT ANY WARRANTY; without even the implied warranty of
++    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++    GNU General Public License for more details.
++
++    You should have received a copy of the GNU General Public License
++    along with this program.  If not, see <https://www.gnu.org/licenses/>.
++*/
++
++package me.kavishdevar.librepods.external
++
++import me.kavishdevar.librepods.core.devices.AirPodsSpecs
++import me.kavishdevar.librepods.core.devices.AppleDevice
++import me.kavishdevar.librepods.core.devices.BaseCapability
++import me.kavishdevar.librepods.core.devices.ConnectionState
++import me.kavishdevar.librepods.core.devices.Device
++
++/** Wire constants of the external heart rate control API. See docs/EXTERNAL_HRM_API.md. */
++object ExternalHrmApi {
++    const val ACTION_BIND = "me.kavishdevar.librepods.action.HEART_RATE_CONTROL"
++
++    const val MSG_REQUEST_START = 1
++    const val MSG_RELEASE = 2
++    const val MSG_GET_STATE = 3
++    const val MSG_STATE = 100
++
++    const val KEY_STATE = "state"
++    const val KEY_EXTERNAL_SESSION = "external_session"
++    const val KEY_HOLDS_REQUEST = "holds_request"
++    const val KEY_ERROR = "error"
++
++    const val ERROR_SERVICE_UNAVAILABLE = "librepods_service_unavailable"
++
++    /** Safety net: an external session never outlives this, even if the client stays bound. */
++    const val MAX_SESSION_MS = 8L * 60 * 60 * 1000
++}
++
++/**
++ * Process-wide glue between LibrePodsService (which owns the devices) and the bound
++ * [HrmControlService] / the Heart Rate screen. The service attaches itself in onCreate.
++ */
++object ExternalHrm {
++    @Volatile
++    private var provider: (() -> Iterable<Device<*, *, *>>)? = null
++
++    val coordinator = HrmSessionCoordinator { currentTarget() }
++
++    val isAttached: Boolean get() = provider != null
++
++    fun attach(devices: () -> Iterable<Device<*, *, *>>) {
++        provider = devices
++    }
++
++    fun detach() {
++        coordinator.releaseAll()
++        provider = null
++    }
++
++    private fun currentTarget(): HrmTarget? =
++        provider?.invoke()
++            ?.filterIsInstance<AppleDevice>()
++            ?.firstOrNull {
++                it.connectionState.value == ConnectionState.CONNECTED &&
++                    AirPodsSpecs.getSpec(it.metadata.value.model).baseCapabilities
++                        .contains(BaseCapability.HRM)
++            }
++            ?.let(::AppleHrmTarget)
++
++    private class AppleHrmTarget(private val device: AppleDevice) : HrmTarget {
++        override val isConnected get() = device.connectionState.value == ConnectionState.CONNECTED
++        override val hrmState get() = device.state.value.hrmState
++        override fun startHr() = device.startHr()
++        override fun stopHr() = device.stopHr()
++    }
++}
+diff --git a/android/app/src/main/kotlin/me/kavishdevar/librepods/external/HrmControlService.kt b/android/app/src/main/kotlin/me/kavishdevar/librepods/external/HrmControlService.kt
+new file mode 100644
+index 0000000..a2ad518
+--- /dev/null
++++ b/android/app/src/main/kotlin/me/kavishdevar/librepods/external/HrmControlService.kt
+@@ -0,0 +1,166 @@
++/*
++    LibrePods - AirPods liberated from Apple’s ecosystem
++    Copyright (C) 2025 LibrePods contributors
++
++    This program is free software: you can redistribute it and/or modify
++    it under the terms of the GNU General Public License as published by
++    the Free Software Foundation, either version 3 of the License, or
++    any later version.
++
++    This program is distributed in the hope that it will be useful,
++    but WITHOUT ANY WARRANTY; without even the implied warranty of
++    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++    GNU General Public License for more details.
++
++    You should have received a copy of the GNU General Public License
++    along with this program.  If not, see <https://www.gnu.org/licenses/>.
++*/
++
++package me.kavishdevar.librepods.external
++
++import android.app.Service
++import android.content.Intent
++import android.os.Bundle
++import android.os.Handler
++import android.os.IBinder
++import android.os.Looper
++import android.os.Message
++import android.os.Messenger
++import android.os.RemoteException
++import android.util.Log
++import me.kavishdevar.librepods.services.LibrePodsService
++
++private const val TAG = "HrmControlService"
++
++/**
++ * Bound service other apps use to request heart rate monitoring (see docs/EXTERNAL_HRM_API.md).
++ *
++ * Any app may use it. The caller is identified by the uid Android attaches to each Messenger message, so
++ * several apps never mix up their requests. Because clients bind to this service, Android tells us when the
++ * client process dies or unbinds: a crashed client can never leave monitoring running.
++ */
++class HrmControlService : Service() {
++    private val handler = Handler(Looper.getMainLooper()) { msg -> handle(msg); true }
++    private val messenger = Messenger(handler)
++    private val deathRecipients = mutableMapOf<String, Pair<IBinder, IBinder.DeathRecipient>>()
++
++    private val watchdog = Runnable {
++        Log.w(TAG, "External heart rate session hit the safety limit, releasing")
++        clearDeathRecipients()
++        ExternalHrm.coordinator.releaseAll()
++    }
++
++    override fun onBind(intent: Intent?): IBinder? =
++        if (intent?.action == ExternalHrmApi.ACTION_BIND) messenger.binder else null
++
++    override fun onUnbind(intent: Intent?): Boolean {
++        // Every client is gone (including a client whose process died): stop what we started.
++        handler.removeCallbacks(watchdog)
++        clearDeathRecipients()
++        ExternalHrm.coordinator.releaseAll()
++        return false
++    }
++
++    override fun onDestroy() {
++        handler.removeCallbacks(watchdog)
++        clearDeathRecipients()
++        ExternalHrm.coordinator.releaseAll()
++        super.onDestroy()
++    }
++
++    private fun handle(msg: Message) {
++        val owner = ownerOf(msg.sendingUid)
++        when (msg.what) {
++            ExternalHrmApi.MSG_REQUEST_START -> start(owner, msg.replyTo)
++            ExternalHrmApi.MSG_RELEASE -> {
++                release(owner)
++                reply(msg.replyTo, stateBundle(owner))
++            }
++            ExternalHrmApi.MSG_GET_STATE -> reply(msg.replyTo, stateBundle(owner))
++        }
++    }
++
++    private fun start(owner: String, replyTo: Messenger?) {
++        if (replyTo == null) {
++            // Without a reply channel we cannot detect the client dying, so we refuse.
++            return
++        }
++        if (!ExternalHrm.isAttached) {
++            try {
++                startForegroundService(Intent(this, LibrePodsService::class.java))
++            } catch (e: Exception) {
++                Log.w(TAG, "Could not start LibrePodsService", e)
++                reply(replyTo, errorBundle(ExternalHrmApi.ERROR_SERVICE_UNAVAILABLE))
++                return
++            }
++        }
++        watch(owner, replyTo)
++        ExternalHrm.coordinator.request(owner)
++        handler.removeCallbacks(watchdog)
++        handler.postDelayed(watchdog, ExternalHrmApi.MAX_SESSION_MS)
++        reply(replyTo, stateBundle(owner))
++    }
++
++    private fun release(owner: String) {
++        unwatch(owner)
++        val snapshot = ExternalHrm.coordinator.release(owner)
++        if (snapshot.owners.isEmpty()) handler.removeCallbacks(watchdog)
++    }
++
++    private fun watch(owner: String, replyTo: Messenger) {
++        val binder = replyTo.binder
++        deathRecipients[owner]?.let { (old, recipient) ->
++            if (old === binder) return
++            old.unlinkToDeath(recipient, 0)
++        }
++        val recipient = IBinder.DeathRecipient {
++            handler.post {
++                Log.i(TAG, "Client $owner died, releasing its heart rate request")
++                deathRecipients.remove(owner)
++                release(owner)
++            }
++        }
++        try {
++            binder.linkToDeath(recipient, 0)
++            deathRecipients[owner] = binder to recipient
++        } catch (e: RemoteException) {
++            // Already dead.
++            ExternalHrm.coordinator.release(owner)
++        }
++    }
++
++    private fun unwatch(owner: String) {
++        deathRecipients.remove(owner)?.let { (binder, recipient) ->
++            runCatching { binder.unlinkToDeath(recipient, 0) }
++        }
++    }
++
++    private fun clearDeathRecipients() {
++        deathRecipients.keys.toList().forEach(::unwatch)
++    }
++
++    private fun ownerOf(uid: Int): String =
++        packageManager.getPackagesForUid(uid)?.firstOrNull() ?: "uid:$uid"
++
++    private fun stateBundle(owner: String): Bundle {
++        val snapshot = ExternalHrm.coordinator.snapshot()
++        return Bundle().apply {
++            putString(ExternalHrmApi.KEY_STATE, snapshot.state.name)
++            putBoolean(ExternalHrmApi.KEY_EXTERNAL_SESSION, snapshot.externalSession)
++            putBoolean(ExternalHrmApi.KEY_HOLDS_REQUEST, owner in snapshot.owners)
++        }
++    }
++
++    private fun errorBundle(error: String) = Bundle().apply {
++        putString(ExternalHrmApi.KEY_ERROR, error)
++    }
++
++    private fun reply(to: Messenger?, data: Bundle) {
++        if (to == null) return
++        try {
++            to.send(Message.obtain(null, ExternalHrmApi.MSG_STATE).also { it.data = data })
++        } catch (e: RemoteException) {
++            Log.w(TAG, "Client went away before the reply", e)
++        }
++    }
++}
+diff --git a/android/app/src/main/kotlin/me/kavishdevar/librepods/external/HrmSessionCoordinator.kt b/android/app/src/main/kotlin/me/kavishdevar/librepods/external/HrmSessionCoordinator.kt
+new file mode 100644
+index 0000000..587b4d7
+--- /dev/null
++++ b/android/app/src/main/kotlin/me/kavishdevar/librepods/external/HrmSessionCoordinator.kt
+@@ -0,0 +1,146 @@
++/*
++    LibrePods - AirPods liberated from Apple’s ecosystem
++    Copyright (C) 2025 LibrePods contributors
++
++    This program is free software: you can redistribute it and/or modify
++    it under the terms of the GNU General Public License as published by
++    the Free Software Foundation, either version 3 of the License, or
++    any later version.
++
++    This program is distributed in the hope that it will be useful,
++    but WITHOUT ANY WARRANTY; without even the implied warranty of
++    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++    GNU General Public License for more details.
++
++    You should have received a copy of the GNU General Public License
++    along with this program.  If not, see <https://www.gnu.org/licenses/>.
++*/
++
++package me.kavishdevar.librepods.external
++
++import me.kavishdevar.librepods.core.data.apple.BuddyState
++
++/**
++ * The device the coordinator drives. Kept as a tiny interface so the session rules can be unit
++ * tested without Bluetooth or Android.
++ */
++interface HrmTarget {
++    val isConnected: Boolean
++    val hrmState: BuddyState
++    fun startHr(): Boolean
++    fun stopHr(): Boolean
++}
++
++enum class ExternalHrmState {
++    /** A compatible device is connected and heart rate monitoring is off. */
++    INACTIVE,
++
++    /** No connected device supports heart rate monitoring (or LibrePods has no device yet). */
++    NO_DEVICE,
++
++    /** Monitoring was requested on the device, no valid reading has arrived yet. */
++    WAITING,
++
++    /** Readings are arriving. */
++    ACTIVE,
++}
++
++data class ExternalHrmSnapshot(
++    val state: ExternalHrmState,
++    /** True when LibrePods started monitoring on behalf of external apps and will stop it again. */
++    val externalSession: Boolean,
++    /** Packages that currently hold a request. */
++    val owners: Set<String>,
++)
++
++/**
++ * Decides when external apps may start and stop heart rate monitoring.
++ *
++ * Rules:
++ *  - A start is only sent when monitoring is off. If it is already running (started by the user from
++ *    the Heart Rate screen, or by the "alert" setting) it is left alone and is NOT considered an
++ *    external session, so releasing never stops it.
++ *  - Monitoring is stopped only when the last owner releases AND this coordinator started it.
++ *  - A package that holds no request can never stop anything.
++ *  - Requests made while no device is connected are remembered and applied on (re)connection.
++ */
++class HrmSessionCoordinator(private val targetProvider: () -> HrmTarget?) {
++    private val owners = linkedSetOf<String>()
++    private var startedByExternal = false
++
++    @Synchronized
++    fun request(owner: String): ExternalHrmSnapshot {
++        owners += owner
++        ensureRunning()
++        return snapshot()
++    }
++
++    @Synchronized
++    fun release(owner: String): ExternalHrmSnapshot {
++        if (!owners.remove(owner)) return snapshot()
++        if (owners.isEmpty()) stopIfOwned()
++        return snapshot()
++    }
++
++    @Synchronized
++    fun releaseAll(): ExternalHrmSnapshot {
++        owners.clear()
++        stopIfOwned()
++        return snapshot()
++    }
++
++    /** Called every time a device reaches the connected state. */
++    @Synchronized
++    fun onTargetConnected() {
++        if (owners.isEmpty()) {
++            startedByExternal = false
++            return
++        }
++        ensureRunning()
++    }
++
++    /** The user took control from the Heart Rate screen: whatever runs is theirs now. */
++    @Synchronized
++    fun onManualStart() {
++        startedByExternal = false
++    }
++
++    @Synchronized
++    fun onManualStop() {
++        startedByExternal = false
++    }
++
++    @Synchronized
++    fun snapshot(): ExternalHrmSnapshot {
++        val target = targetProvider()
++        val state = when {
++            target == null || !target.isConnected -> ExternalHrmState.NO_DEVICE
++            else -> when (target.hrmState) {
++                BuddyState.INACTIVE -> ExternalHrmState.INACTIVE
++                BuddyState.WAITING -> ExternalHrmState.WAITING
++                BuddyState.ACTIVE -> ExternalHrmState.ACTIVE
++            }
++        }
++        return ExternalHrmSnapshot(state, startedByExternal, owners.toSet())
++    }
++
++    private fun ensureRunning() {
++        val target = targetProvider() ?: return
++        if (!target.isConnected) return
++        if (target.hrmState == BuddyState.INACTIVE && target.startHr()) {
++            startedByExternal = true
++        }
++    }
++
++    private fun stopIfOwned() {
++        if (!startedByExternal) return
++        val target = targetProvider()
++        if (target == null || !target.isConnected || target.hrmState == BuddyState.INACTIVE) {
++            // Nothing left to stop: the device went away (its state resets on disconnect).
++            startedByExternal = false
++            return
++        }
++        // If the stop fails the flag is kept so the next release/disconnect can retry.
++        if (target.stopHr()) startedByExternal = false
++    }
++}
+diff --git a/android/app/src/main/kotlin/me/kavishdevar/librepods/presentation/viewmodel/AppleViewModel.kt b/android/app/src/main/kotlin/me/kavishdevar/librepods/presentation/viewmodel/AppleViewModel.kt
+index ae07aa3..869f648 100644
+--- a/android/app/src/main/kotlin/me/kavishdevar/librepods/presentation/viewmodel/AppleViewModel.kt
++++ b/android/app/src/main/kotlin/me/kavishdevar/librepods/presentation/viewmodel/AppleViewModel.kt
+@@ -42,6 +42,7 @@ import me.kavishdevar.librepods.data.xposed.XposedRemotePrefProvider
+ import me.kavishdevar.librepods.database.app.AppSettingsEntity
+ import me.kavishdevar.librepods.database.app.AppStateEntity
+ import me.kavishdevar.librepods.repository.AppDataRepository
++import me.kavishdevar.librepods.external.ExternalHrm
+ import me.kavishdevar.librepods.repository.HeartRateRepository
+ import me.kavishdevar.librepods.repository.RecordingRepository
+ import kotlin.time.Duration
+@@ -192,8 +193,15 @@ class AppleViewModel(
+     fun setPostureAlertEnabled(enabled: Boolean) = device.setPostureAlertEnabled(enabled)
+     fun setPostureAlertThreshold(threshold: Int) = device.setPostureAlertThreshold(threshold)
+ 
+-    fun startHr() = device.startHr()
+-    fun stopHr() = device.stopHr()
++    fun startHr(): Boolean {
++        ExternalHrm.coordinator.onManualStart()
++        return device.startHr()
++    }
++
++    fun stopHr(): Boolean {
++        ExternalHrm.coordinator.onManualStop()
++        return device.stopHr()
++    }
+     fun setHrRange(range: ClosedRange<Long>) {
+         _heartRateRange.value = range
+     }
+diff --git a/android/app/src/main/kotlin/me/kavishdevar/librepods/services/LibrePodsService.kt b/android/app/src/main/kotlin/me/kavishdevar/librepods/services/LibrePodsService.kt
+index 6cc1bfd..a7c0333 100644
+--- a/android/app/src/main/kotlin/me/kavishdevar/librepods/services/LibrePodsService.kt
++++ b/android/app/src/main/kotlin/me/kavishdevar/librepods/services/LibrePodsService.kt
+@@ -65,6 +65,7 @@ import me.kavishdevar.librepods.core.devices.BatteryStatus
+ import me.kavishdevar.librepods.core.devices.ComponentStatus
+ import me.kavishdevar.librepods.core.devices.ConnectionState
+ import me.kavishdevar.librepods.core.devices.Device
++import me.kavishdevar.librepods.external.ExternalHrm
+ import me.kavishdevar.librepods.core.devices.DeviceComponent
+ import me.kavishdevar.librepods.core.devices.DeviceComponentState
+ import me.kavishdevar.librepods.core.devices.format
+@@ -266,6 +267,8 @@ class LibrePodsService: Service() {
+     override fun onCreate() {
+         super.onCreate()
+ 
++        ExternalHrm.attach { devices.value.values }
++
+         observeAppSettings()
+ 
+         registerBluetoothReceivers()
+@@ -340,6 +343,7 @@ class LibrePodsService: Service() {
+     }
+ 
+     override fun onDestroy() {
++        ExternalHrm.detach()
+         unregisterBluetoothReceivers()
+         bleManager.stop()
+         serviceCoroutineScope.cancel("Service stopped")
+@@ -586,6 +590,11 @@ class LibrePodsService: Service() {
+                     }
+                 }
+ 
++                if (state == ConnectionState.CONNECTED && previousConnectionState != ConnectionState.CONNECTED) {
++                    // Re-apply a heart rate request made by an external app while we were disconnected.
++                    ExternalHrm.coordinator.onTargetConnected()
++                }
++
+                 previousConnectionState = state
+             }
+         }
+diff --git a/android/app/src/test/kotlin/me/kavishdevar/librepods/external/HrmSessionCoordinatorTest.kt b/android/app/src/test/kotlin/me/kavishdevar/librepods/external/HrmSessionCoordinatorTest.kt
+new file mode 100644
+index 0000000..e4afb7f
+--- /dev/null
++++ b/android/app/src/test/kotlin/me/kavishdevar/librepods/external/HrmSessionCoordinatorTest.kt
+@@ -0,0 +1,225 @@
++/*
++    LibrePods - AirPods liberated from Apple’s ecosystem
++    Copyright (C) 2025 LibrePods contributors
++
++    This program is free software: you can redistribute it and/or modify
++    it under the terms of the GNU General Public License as published by
++    the Free Software Foundation, either version 3 of the License, or
++    any later version.
++
++    This program is distributed in the hope that it will be useful,
++    but WITHOUT ANY WARRANTY; without even the implied warranty of
++    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++    GNU General Public License for more details.
++
++    You should have received a copy of the GNU General Public License
++    along with this program.  If not, see <https://www.gnu.org/licenses/>.
++*/
++
++package me.kavishdevar.librepods.external
++
++import me.kavishdevar.librepods.core.data.apple.BuddyState
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++private class FakeTarget(
++    override var isConnected: Boolean = true,
++    override var hrmState: BuddyState = BuddyState.INACTIVE,
++) : HrmTarget {
++    var starts = 0
++    var stops = 0
++    var startSucceeds = true
++    var stopSucceeds = true
++
++    override fun startHr(): Boolean {
++        starts++
++        if (startSucceeds) hrmState = BuddyState.WAITING
++        return startSucceeds
++    }
++
++    override fun stopHr(): Boolean {
++        stops++
++        if (stopSucceeds) hrmState = BuddyState.INACTIVE
++        return stopSucceeds
++    }
++}
++
++class HrmSessionCoordinatorTest {
++    private val gymmane = "com.gymmane.app"
++    private val other = "com.example.other"
++
++    private fun coordinator(target: FakeTarget?) = HrmSessionCoordinator { target }
++
++    @Test
++    fun requestStartsMonitoringOnceAndReleaseStopsIt() {
++        val t = FakeTarget()
++        val c = coordinator(t)
++
++        val snap = c.request(gymmane)
++        assertEquals(1, t.starts)
++        assertTrue(snap.externalSession)
++        assertEquals(ExternalHrmState.WAITING, snap.state)
++
++        c.release(gymmane)
++        assertEquals(1, t.stops)
++        assertEquals(BuddyState.INACTIVE, t.hrmState)
++        assertFalse(c.snapshot().externalSession)
++    }
++
++    @Test
++    fun duplicateRequestsNeverStartASecondSession() {
++        val t = FakeTarget()
++        val c = coordinator(t)
++        c.request(gymmane)
++        c.request(gymmane)
++        c.request(gymmane)
++        assertEquals(1, t.starts)
++    }
++
++    @Test
++    fun aSessionStartedByTheUserIsNeverStoppedByRelease() {
++        val t = FakeTarget(hrmState = BuddyState.ACTIVE)
++        val c = coordinator(t)
++
++        val snap = c.request(gymmane)
++        assertEquals(0, t.starts)
++        assertFalse(snap.externalSession)
++
++        c.release(gymmane)
++        assertEquals(0, t.stops)
++        assertEquals(BuddyState.ACTIVE, t.hrmState)
++    }
++
++    @Test
++    fun userTakingOverDuringAnExternalSessionKeepsItRunning() {
++        val t = FakeTarget()
++        val c = coordinator(t)
++        c.request(gymmane)
++        c.onManualStart()
++        c.release(gymmane)
++        assertEquals(0, t.stops)
++    }
++
++    @Test
++    fun aPackageThatHoldsNoRequestCannotStopAnything() {
++        val t = FakeTarget()
++        val c = coordinator(t)
++        c.request(gymmane)
++        c.release(other)
++        assertEquals(0, t.stops)
++        assertEquals(BuddyState.WAITING, t.hrmState)
++    }
++
++    @Test
++    fun monitoringStopsOnlyWhenTheLastOwnerReleases() {
++        val t = FakeTarget()
++        val c = coordinator(t)
++        c.request(gymmane)
++        c.request(other)
++        assertEquals(1, t.starts)
++
++        c.release(gymmane)
++        assertEquals(0, t.stops)
++        c.release(other)
++        assertEquals(1, t.stops)
++    }
++
++    @Test
++    fun requestWithoutDeviceIsAppliedWhenTheDeviceConnects() {
++        val t = FakeTarget(isConnected = false)
++        val c = coordinator(t)
++
++        val snap = c.request(gymmane)
++        assertEquals(0, t.starts)
++        assertEquals(ExternalHrmState.NO_DEVICE, snap.state)
++
++        t.isConnected = true
++        c.onTargetConnected()
++        assertEquals(1, t.starts)
++        assertTrue(c.snapshot().externalSession)
++    }
++
++    @Test
++    fun reconnectRestartsMonitoringForAnActiveRequest() {
++        val t = FakeTarget()
++        val c = coordinator(t)
++        c.request(gymmane)
++
++        // Bluetooth drops: the device resets its state.
++        t.isConnected = false
++        t.hrmState = BuddyState.INACTIVE
++        t.isConnected = true
++        c.onTargetConnected()
++
++        assertEquals(2, t.starts)
++        assertEquals(BuddyState.WAITING, t.hrmState)
++    }
++
++    @Test
++    fun reconnectWithoutOwnersDoesNothing() {
++        val t = FakeTarget()
++        val c = coordinator(t)
++        c.request(gymmane)
++        c.release(gymmane)
++        c.onTargetConnected()
++        assertEquals(1, t.starts)
++    }
++
++    @Test
++    fun releaseWhileDisconnectedDoesNotTryToStopAndClearsOwnership() {
++        val t = FakeTarget()
++        val c = coordinator(t)
++        c.request(gymmane)
++        t.isConnected = false
++        c.release(gymmane)
++        assertEquals(0, t.stops)
++        assertFalse(c.snapshot().externalSession)
++    }
++
++    @Test
++    fun failedStartIsNotRecordedAsAnExternalSession() {
++        val t = FakeTarget().apply { startSucceeds = false }
++        val c = coordinator(t)
++        assertFalse(c.request(gymmane).externalSession)
++        c.release(gymmane)
++        assertEquals(0, t.stops)
++    }
++
++    @Test
++    fun failedStopIsRetriedByTheNextRelease() {
++        val t = FakeTarget().apply { stopSucceeds = false }
++        val c = coordinator(t)
++        c.request(gymmane)
++        c.release(gymmane)
++        assertEquals(1, t.stops)
++        assertTrue(c.snapshot().externalSession)
++
++        t.stopSucceeds = true
++        c.request(gymmane)
++        c.release(gymmane)
++        assertEquals(2, t.stops)
++        assertFalse(c.snapshot().externalSession)
++    }
++
++    @Test
++    fun releaseAllStopsAnExternalSessionButNotAUserSession() {
++        val external = FakeTarget()
++        coordinator(external).also { it.request(gymmane); it.releaseAll() }
++        assertEquals(1, external.stops)
++
++        val user = FakeTarget(hrmState = BuddyState.WAITING)
++        coordinator(user).also { it.request(gymmane); it.releaseAll() }
++        assertEquals(0, user.stops)
++    }
++
++    @Test
++    fun noTargetMeansNoDeviceAndNoCrash() {
++        val c = coordinator(null)
++        assertEquals(ExternalHrmState.NO_DEVICE, c.request(gymmane).state)
++        assertEquals(setOf(gymmane), c.snapshot().owners)
++        assertNull(c.releaseAll().owners.firstOrNull())
++    }
++}
+diff --git a/docs/EXTERNAL_HRM_API.md b/docs/EXTERNAL_HRM_API.md
+new file mode 100644
+index 0000000..8215928
+--- /dev/null
++++ b/docs/EXTERNAL_HRM_API.md
+@@ -0,0 +1,73 @@
++# External heart rate control API (Android)
++
++Lets another app on the same phone start and stop AirPods heart rate monitoring (AirPods Pro 3) without
++the user opening LibrePods. Everything is local: no network, no root, no new permission for the caller.
++Heart rate readings still flow only through the existing LibrePods → Health Connect path; this API
++carries **no heart rate data**, only start/stop requests and a coarse state.
++
++> Requires the heart rate feature, which currently lives in the `android/rewrite` branch.
++
++## Mechanism
++
++A bound service using a `Messenger`.
++
++| | |
++|---|---|
++| Package | `me.kavishdevar.librepods` |
++| Service | `me.kavishdevar.librepods.external.HrmControlService` |
++| Bind action | `me.kavishdevar.librepods.action.HEART_RATE_CONTROL` |
++
++The caller must declare `<queries><package android:name="me.kavishdevar.librepods"/></queries>` (Android 11+
++package visibility) and bind with the **application** context so the connection outlives any activity.
++
++Why a bound service rather than a broadcast: Android gives LibrePods the caller's uid on every message, and
++tells LibrePods when the caller unbinds or its process dies. A crashed client therefore can never leave
++monitoring running.
++
++## Messages (client → LibrePods)
++
++| `what` | Name | Meaning |
++|---|---|---|
++| 1 | `MSG_REQUEST_START` | Hold a request for monitoring. **`replyTo` is required.** Idempotent. |
++| 2 | `MSG_RELEASE` | Drop your request. |
++| 3 | `MSG_GET_STATE` | Ask for the current state. |
++
++Every message gets one reply (`what = 100`, `MSG_STATE`) with a `Bundle`:
++
++| Key | Type | Meaning |
++|---|---|---|
++| `state` | String | `INACTIVE`, `NO_DEVICE`, `WAITING`, `ACTIVE` |
++| `external_session` | Boolean | LibrePods started monitoring for external apps and will stop it |
++| `holds_request` | Boolean | the caller currently holds a request |
++| `error` | String | instead of the above: `librepods_service_unavailable` |
++
++## Rules
++
++* Any app may use the API. Requests are keyed by the caller's package (taken from the uid Android attaches to
++  each message), so apps never mix up their requests.
++* A start is sent only if monitoring is off. If the user (Heart Rate screen) or the "alert" setting already
++  runs it, LibrePods leaves it alone and **never stops it** on release.
++* Several apps may hold requests; monitoring stops when the last one releases.
++* A package that holds no request cannot stop anything.
++* A request made while no compatible AirPods is connected (`NO_DEVICE`) is remembered and applied when the
++  device connects; after a Bluetooth drop it is re-applied on reconnection.
++* Release happens automatically when the client unbinds or dies, and at the latest after 8 hours
++  (`MAX_SESSION_MS`).
++* If the user starts or stops monitoring by hand from the Heart Rate screen, LibrePods treats it as theirs.
++
++## Client sketch
++
++```kotlin
++val intent = Intent(ExternalHrmApi.ACTION_BIND).setPackage("me.kavishdevar.librepods")
++context.applicationContext.bindService(intent, connection, Context.BIND_AUTO_CREATE)
++// onServiceConnected(binder): service = Messenger(binder)
++service.send(Message.obtain(null, 1).also { it.replyTo = myMessenger })   // start
++service.send(Message.obtain(null, 2).also { it.replyTo = myMessenger })   // release
++```
++
++## Limitations
++
++* If LibrePods' foreground service is not running, Android may refuse to start it from the background; the
++  reply is then `librepods_service_unavailable`. LibrePods normally runs from boot.
++* There is no caller allow-list: any installed app can ask LibrePods to run heart rate monitoring (it can
++  never stop a session it did not start, and an external session ends after 8 hours at the latest).
+-- 
+2.43.0
+
