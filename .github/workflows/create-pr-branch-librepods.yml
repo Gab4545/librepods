@@ -1,7 +1,7 @@
 name: Create pull request branch
 
 # Run it by hand: Actions tab -> "Create pull request branch" -> Run workflow.
-# It applies librepods-external-hrm.patch to the upstream android/rewrite commit it was written for, as a single
+# It applies librepods-external-hrm.patch to the upstream fork commit it was written for, as a single
 # commit in YOUR name, and pushes it to your fork as the branch feature/external-hrm-control.
 
 on:
@@ -11,7 +11,7 @@ permissions:
   contents: write
 
 env:
-  BASE_SHA: 2e244d3fc7a52aa8bf6177480f1efa4f0d3bc415
+  BASE_SHA: 01ed02ce65eeff3313602190b06e6d1807023aab
   BRANCH: feature/external-hrm-control
 
 jobs:
@@ -30,8 +30,8 @@ jobs:
 
       - name: Start from the upstream commit
         run: |
-          git remote add upstream https://github.com/librepods-org/librepods.git
-          git fetch --quiet upstream android/rewrite
+          git remote add upstream https://github.com/oenderg/librepods-personal.git
+          git fetch --quiet upstream fork
           git checkout -B "$BRANCH" "$BASE_SHA"
 
       - name: Apply the patch in your name
