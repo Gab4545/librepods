@@ -1,6 +1,8 @@
 name: Create pull request branch
 
 # Run it by hand: Actions tab -> "Create pull request branch" -> Run workflow.
+# If the push is refused because of workflow files, add a repository secret PUSH_TOKEN (a token that may write
+# contents and workflows on this repository) and run it again.
 # It applies librepods-external-hrm.patch to the upstream fork commit it was written for, as a single
 # commit in YOUR name, and pushes it to your fork as the branch feature/external-hrm-control.
 
@@ -22,6 +24,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          token: ${{ secrets.PUSH_TOKEN || github.token }}
 
       - name: Keep the patch aside
         run: |
